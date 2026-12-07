@@ -72,8 +72,6 @@ Launch the game (for a modpack, use its own folder or the desktop shortcut; Stea
 - Perfect Comms: the first-time setup opens automatically; voice settings are on `F10`. [Troubleshooting](https://artriy.github.io/Perfect-Comms/troubleshooting)
 - Town of Us: Mira: the TOU Mira logo shows in the top-left when it works. [Docs](https://au-avengers.github.io/docs.toum.gg/)
 
-`Install-PerfectComms.ps1` / `.cmd` are the old names and still work: they run this installer.
-
 ---
 
 Unofficial installer. Not affiliated with Innersloth, Among Us, or the mods' authors.
