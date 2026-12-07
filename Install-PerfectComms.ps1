@@ -521,16 +521,31 @@ function Get-BepInExZip {
 # ---------------------------------------------------------------------------------------------
 # Installation
 # ---------------------------------------------------------------------------------------------
-function Wait-GameClosed {
+# Only a game running from one of the target folders (or from an unknown location) blocks the
+# install; a different copy of Among Us may keep running.
+function Get-BlockingGameProcesses($Targets) {
+    $blocking = @()
+    foreach ($proc in @(Get-Process -Name 'Among Us' -ErrorAction SilentlyContinue)) {
+        $dir = $null
+        try { if ($proc.Path) { $dir = Get-NormalizedPath (Split-Path -Parent $proc.Path) } } catch { }
+        if (-not $dir) { $blocking += $proc; continue }
+        foreach ($t in $Targets) {
+            if ($dir -ieq $t.Path) { $blocking += $proc; break }
+        }
+    }
+    return $blocking
+}
+
+function Wait-GameClosed($Targets) {
     while ($true) {
-        $running = @(Get-Process -Name 'Among Us' -ErrorAction SilentlyContinue)
+        $running = @(Get-BlockingGameProcesses $Targets)
         if ($running.Count -eq 0) { return $true }
-        Write-Warn 'Among Us is running. Close the game to continue.'
+        Write-Warn 'Among Us is running from the folder being installed into. Close the game to continue.'
         if ($Yes) {
             Write-Info 'Waiting up to 60 seconds for the game to close...'
             for ($i = 0; $i -lt 60; $i++) {
                 Start-Sleep -Seconds 1
-                if (@(Get-Process -Name 'Among Us' -ErrorAction SilentlyContinue).Count -eq 0) { return $true }
+                if (@(Get-BlockingGameProcesses $Targets).Count -eq 0) { return $true }
             }
             return $false
         }
@@ -682,7 +697,7 @@ function Invoke-Installer {
         return 1
     }
 
-    if (-not (Wait-GameClosed)) { Write-Err 'Installation cancelled: Among Us is still running.'; return 1 }
+    if (-not (Wait-GameClosed $targets)) { Write-Err 'Installation cancelled: Among Us is still running.'; return 1 }
 
     New-Item -ItemType Directory -Path $WorkDir -Force | Out-Null
     $release = Get-LatestReleaseInfo
