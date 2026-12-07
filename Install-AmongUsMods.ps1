@@ -80,7 +80,13 @@ $Catalog = @(
         Summary = 'roles modpack (creates a separate "Among Us - TOU Mira" copy)'
         Repo = 'AU-Avengers/TOU-Mira'; AssetPattern = 'TouMira*x64*.zip'; MarkerDll = 'TownOfUsMira.dll'
         FolderName = 'Among Us - TOU Mira'
-        Help = 'https://au-avengers.github.io/docs.toum.gg/docs/install/intro'
+        # TOU 1.7.9-beta2 shipped a 9-byte "Not Found" page instead of this patcher (wrong version
+        # variable in their build workflow). Without it the GC frees objects the game still uses,
+        # e.g. the Steam manager ("no connection to Steam servers").
+        RequiredFiles = @(
+            [pscustomobject]@{ Path = 'BepInEx\patchers\Il2CppInteropGcFix.dll'; Repo = 'AU-Avengers/Il2CppInteropGcFix'; Asset = 'Il2CppInteropGcFix.dll' }
+        )
+        Help ='https://au-avengers.github.io/docs.toum.gg/docs/install/intro'
         Notes = 'Town of Us: Mira: launch it from its own folder or the desktop shortcut; the TOU Mira logo shows in the top-left when it works.'
     }
 )
@@ -824,6 +830,50 @@ function Get-FolderSize([string]$Path) {
     return $sum
 }
 
+function Test-PeFile([string]$File) {
+    if (-not (Test-Path -LiteralPath $File -PathType Leaf)) { return $false }
+    $fs = $null
+    try {
+        $fs = [IO.File]::OpenRead($File)
+        if ($fs.Length -lt 512) { return $false }
+        return ($fs.ReadByte() -eq 0x4D -and $fs.ReadByte() -eq 0x5A)   # 'MZ'
+    } catch { return $false }
+    finally { if ($fs) { $fs.Dispose() } }
+}
+
+# Restores pack files that are missing or are not real DLLs (e.g. a saved "Not Found" page), and
+# warns about any other broken DLL the pack loads.
+function Repair-PackFiles($Pack, [string]$Game) {
+    if ($Pack.PSObject.Properties['RequiredFiles']) {
+        foreach ($rf in $Pack.RequiredFiles) {
+            $target = Join-Path $Game $rf.Path
+            if (Test-PeFile $target) { continue }
+            $what = if (Test-Path -LiteralPath $target) { 'is broken' } else { 'is missing' }
+            Write-Warn "$($rf.Path) $what; downloading the official file from $($rf.Repo)."
+            try {
+                $rel = Get-LatestAsset $rf.Repo $rf.Asset
+                $file = Get-AssetFile $rel $rf.Asset $null
+                if (-not (Test-PeFile $file)) { throw "$($rf.Asset) from $($rf.Repo) is not a valid DLL." }
+                $dir = Split-Path -Parent $target
+                if (-not (Test-Path -LiteralPath $dir)) { New-Item -ItemType Directory -Path $dir -Force | Out-Null }
+                Copy-Item -LiteralPath $file -Destination $target -Force
+                Write-Ok "Repaired $($rf.Path) ($($rf.Repo) $($rel.Tag))."
+                Add-Result $Game "fix $($rf.Asset)" 'installed'
+            } catch {
+                Write-Err "Could not repair $($rf.Path): $($_.Exception.Message)"
+                Add-Result $Game "fix $($rf.Asset)" 'failed'
+            }
+        }
+    }
+    foreach ($sub in @('BepInEx\plugins', 'BepInEx\patchers')) {
+        $dir = Join-Path $Game $sub
+        if (-not (Test-Path -LiteralPath $dir)) { continue }
+        foreach ($dll in Get-ChildItem -LiteralPath $dir -Filter '*.dll' -Recurse -File -ErrorAction SilentlyContinue) {
+            if (-not (Test-PeFile $dll.FullName)) { Write-Warn "$($dll.FullName) is not a valid DLL ($($dll.Length) bytes); BepInEx cannot load it." }
+        }
+    }
+}
+
 function Install-EpicStarter([string]$Game) {
     if (Test-Path -LiteralPath (Join-Path $Game $EpicStarterExe)) { Write-Ok "$EpicStarterExe already present."; return }
     Write-Info "Epic Games copies need $EpicStarterExe to log in through the Epic launcher (from the TOU install guide)."
@@ -1036,6 +1086,8 @@ function Install-PackInto($Pack, $Entry, $Plugins) {
         Write-Ok "$($Pack.Name) $($release.Tag) installed$from. $($r.Copied) files written$(if ($r.KeptConfigs) { ", $($r.KeptConfigs) existing config file(s) kept" })."
         Add-Result $game $Pack.Name 'installed'
     }
+
+    Repair-PackFiles $Pack $game
 
     $platform = Get-GamePlatform $game
     if ($platform -eq 'Epic') {
