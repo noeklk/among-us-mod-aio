@@ -20,9 +20,14 @@
     Double-click Install-AmongUsMods.cmd, or run in PowerShell:
         & ([scriptblock]::Create((irm https://raw.githubusercontent.com/noeklk/among-us-mod-aio/main/Install-AmongUsMods.ps1)))
 
+    By default it runs without asking anything: it installs/updates Town of Us: Mira + Perfect
+    Comms, picks the Steam (then Epic) game to copy, updates existing copies and refreshes the
+    desktop shortcut. Questions get their default answer. Use -Interactive to choose yourself.
+
 .PARAMETER Mods
-    Mods to install, by id: PerfectComms, TouMira (comma-separated or repeated). Skips the menu.
-    With -Yes and no -Mods, Perfect Comms is installed.
+    Mods to install, by id: PerfectComms, TouMira (comma-separated or repeated). Default: both.
+.PARAMETER Interactive
+    Show the mod menu and ask before each step instead of using the defaults.
 .PARAMETER GamePath
     Among Us folders (or paths to "Among Us.exe") to use instead of searching. For a pack, this is
     either an existing pack copy to update or the game to copy from.
@@ -32,13 +37,13 @@
 .PARAMETER All
     Plugins: install into every detected installation. Packs: update every existing copy.
 .PARAMETER Yes
-    Answer yes to every prompt (non-interactive).
+    Answer yes to every question, even those whose default is no (for scripts).
 .PARAMETER Force
     Reinstall even when already up to date.
 .PARAMETER SkipBepInEx
     Never install BepInEx for plugins; skip installations that do not have it.
 .PARAMETER NoShortcut
-    Do not create a desktop shortcut for a new pack copy.
+    Do not create or refresh the desktop shortcut of a pack copy.
 .PARAMETER PauseAtEnd
     Wait for Enter before exiting (used by the .cmd launcher so the window stays open).
 #>
@@ -48,6 +53,7 @@ param(
     [string[]]$GamePath,
     [string]$CopyPath,
     [switch]$All,
+    [switch]$Interactive,
     [switch]$Yes,
     [switch]$Force,
     [switch]$SkipBepInEx,
@@ -63,20 +69,21 @@ try { [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::S
 
 # ---------------------------------------------------------------------------------------------
 # Mod catalog. To add a mod, add an entry here.
+#   Default = $true: installed when no -Mods is given (no menu without -Interactive).
 #   Plugin: Repo + Asset (exact .dll asset name) + ProductName (DLL product, used to find copies).
 #   Pack:   Repo + AssetPattern (x64 zip laid out like the game folder) + MarkerDll (plugin that
 #           identifies an installed copy) + FolderName (name of the game copy).
 # ---------------------------------------------------------------------------------------------
 $Catalog = @(
     [pscustomobject]@{
-        Id = 'PerfectComms'; Kind = 'Plugin'; Name = 'Perfect Comms'
+        Id = 'PerfectComms'; Kind = 'Plugin'; Name = 'Perfect Comms'; Default = $true
         Summary = 'proximity voice chat (adds to any install, works with packs)'
         Repo = 'artriy/Perfect-Comms'; Asset = 'PerfectComms.dll'; ProductName = 'Perfect Comms'
         Help = 'https://artriy.github.io/Perfect-Comms/troubleshooting'
         Notes = 'Perfect Comms: the first-time setup opens automatically; voice settings are on F10.'
     },
     [pscustomobject]@{
-        Id = 'TouMira'; Kind = 'Pack'; Name = 'Town of Us: Mira'
+        Id = 'TouMira'; Kind = 'Pack'; Name = 'Town of Us: Mira'; Default = $true
         Summary = 'roles modpack (creates a separate "Among Us - TOU Mira" copy)'
         Repo = 'AU-Avengers/TOU-Mira'; AssetPattern = 'TouMira*x64*.zip'; MarkerDll = 'TownOfUsMira.dll'
         FolderName = 'Among Us - TOU Mira'
@@ -130,8 +137,12 @@ function Write-Ok([string]$Message)   { Write-Host "    [OK] $Message" -Foregrou
 function Write-Warn([string]$Message) { Write-Host "    [!] $Message" -ForegroundColor Yellow }
 function Write-Err([string]$Message)  { Write-Host "    [X] $Message" -ForegroundColor Red }
 
+# Without -Interactive nothing is asked: every question takes its default answer.
+$script:NoPrompt = [bool]($Yes -or -not $Interactive)
+
 function Confirm-Action([string]$Question, [bool]$Default = $true) {
     if ($Yes) { return $true }
+    if (-not $Interactive) { return $Default }
     $suffix = if ($Default) { '[Y/n]' } else { '[y/N]' }
     while ($true) {
         $answer = Read-Host "    $Question $suffix"
@@ -496,7 +507,7 @@ function Select-Mods {
         }
         return $chosen
     }
-    if ($Yes) { return @($Catalog | Where-Object { $_.Id -eq 'PerfectComms' }) }
+    if ($script:NoPrompt) { return @($Catalog | Where-Object { $_.Default }) }
 
     Write-Step 'What do you want to install?'
     for ($i = 0; $i -lt $Catalog.Count; $i++) {
@@ -536,8 +547,8 @@ function Select-PluginTargets {
         $manual = Read-ManualPath
         if ($manual) { return @($manual) } else { return @() }
     }
-    if ($Yes) {
-        Write-Err 'Several installations were found. Re-run with -All or -GamePath "<folder>".'
+    if ($script:NoPrompt) {
+        Write-Err 'Several installations were found. Re-run with -All, -GamePath "<folder>" or -Interactive.'
         return @()
     }
     $picked = Read-Choice $candidates 'Choose: number(s) like 1 or 1,3 - A = all - P = paste another path - Q = quit' $true $true
@@ -677,9 +688,9 @@ function Wait-GameClosed([string[]]$Paths) {
     while ($true) {
         if (@(Get-BlockingGameProcesses $Paths).Count -eq 0) { return $true }
         Write-Warn 'Among Us is running from a folder being modified. Close the game to continue.'
-        if ($Yes) {
-            Write-Info 'Waiting up to 60 seconds for the game to close...'
-            for ($i = 0; $i -lt 60; $i++) {
+        if ($script:NoPrompt) {
+            Write-Info 'Waiting for the game to close (up to 10 minutes)...'
+            for ($i = 0; $i -lt 600; $i++) {
                 Start-Sleep -Seconds 1
                 if (@(Get-BlockingGameProcesses $Paths).Count -eq 0) { return $true }
             }
@@ -967,11 +978,12 @@ function Select-PackSource($Pack, $Candidates) {
         return Read-ManualPath 'Paste the folder of your Steam/Epic Among Us (or leave empty to cancel)'
     }
     if ($sources.Count -eq 1) { return $sources[0] }
-    $official = @($sources | Where-Object { $_.Source -in @('Steam', 'Epic Games') })
-    if ($Yes) {
-        if ($official.Count -eq 1) { return $official[0] }
-        Write-Err 'Several Among Us installations could be copied. Re-run with -GamePath "<the Steam/Epic game folder>".'
-        return $null
+    if ($script:NoPrompt) {
+        # Prefer the store installs: Steam, then Epic, then anything else that was found.
+        $rank = @{ 'Steam' = 0; 'Epic Games' = 1; 'Registry' = 2; 'Running game' = 3; 'Command line' = 4; 'Found on disk' = 5 }
+        $best = $sources | Sort-Object { if ($rank.ContainsKey($_.Source)) { $rank[$_.Source] } else { 9 } } | Select-Object -First 1
+        Write-Info "Using $($best.Path) [$($best.Source)] as the game to copy."
+        return $best
     }
     Write-Info "Which Among Us should be copied for $($Pack.Name)? (pick your normal Steam/Epic game)"
     for ($i = 0; $i -lt $sources.Count; $i++) { Write-Host ("    {0,2}) {1}" -f ($i + 1), (Describe-Install $sources[$i])) }
@@ -991,8 +1003,8 @@ function Get-PackPlan($Pack) {
     }
 
     if ($existing.Count -gt 0) {
-        # Copies named with -GamePath, -All or -Yes are updated without asking which one.
-        $updateAll = [bool]($All -or $Yes -or $GamePath)
+        # Without -Interactive (or with -GamePath / -All) every existing copy is updated.
+        $updateAll = [bool]($All -or $script:NoPrompt -or $GamePath)
         if ($existing.Count -eq 1 -and -not $updateAll) {
             Write-Host ''
             Write-Info "$($Pack.Name) is already installed in: $($existing[0].Path)"
@@ -1100,9 +1112,10 @@ function Install-PackInto($Pack, $Entry, $Plugins) {
         Add-Result $game $m.Name $r
     }
 
-    if ($Entry.Action -eq 'Create' -and -not $NoShortcut) {
+    # Created on install and refreshed on every update, so a deleted or moved shortcut comes back.
+    if (-not $NoShortcut) {
         $target = if ($platform -eq 'Epic') { Join-Path $game $EpicStarterExe } else { Join-Path $game 'Among Us.exe' }
-        if (Confirm-Action "Create a desktop shortcut '$(Split-Path -Leaf $game)'?") { New-GameShortcut (Split-Path -Leaf $game) $game $target }
+        New-GameShortcut (Split-Path -Leaf $game) $game $target
     }
     if ($platform -eq 'Steam') { Write-Info 'Steam must be running when you start this copy.' }
     if ($Entry.Action -eq 'Create') { Write-Info 'The first launch takes 1-3 minutes while BepInEx prepares the game. This is normal.' }
@@ -1142,6 +1155,7 @@ function Request-Elevation([string[]]$Paths, $Plugins) {
         '-Mods', (($Plugins | ForEach-Object { $_.Id }) -join ','),
         '-GamePath', ('"' + ($Paths -join '|') + '"'), '-PauseAtEnd')
     if ($Yes)         { $argList += '-Yes' }
+    if ($Interactive) { $argList += '-Interactive' }
     if ($Force)       { $argList += '-Force' }
     if ($SkipBepInEx) { $argList += '-SkipBepInEx' }
     Start-Process -FilePath 'powershell.exe' -ArgumentList $argList -Verb RunAs | Out-Null
