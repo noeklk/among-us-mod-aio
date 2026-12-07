@@ -23,7 +23,7 @@ Open PowerShell (Start menu → type `PowerShell`) and paste:
 
 ### Option 2: Double-click
 
-Download [`Install-AmongUsMods.cmd`](https://github.com/noeklk/among-us-mod-aio/raw/main/Install-AmongUsMods.cmd) and double-click it.
+Download [`Install-AmongUsMods.cmd`](https://github.com/noeklk/among-us-mod-aio/releases/latest/download/Install-AmongUsMods.cmd) and double-click it.
 If Windows shows a security warning, click **More info → Run anyway**.
 
 Run it again any time to update.
