@@ -44,6 +44,8 @@
     Never install BepInEx for plugins; skip installations that do not have it.
 .PARAMETER NoShortcut
     Do not create or refresh the desktop shortcut of a pack copy.
+.PARAMETER SkipProfileCheck
+    Install even if the normal game has never been started (no Among Us profile on this PC yet).
 .PARAMETER PauseAtEnd
     Wait for Enter before exiting (used by the .cmd launcher so the window stays open).
 #>
@@ -58,6 +60,7 @@ param(
     [switch]$Force,
     [switch]$SkipBepInEx,
     [switch]$NoShortcut,
+    [switch]$SkipProfileCheck,
     [switch]$PauseAtEnd
 )
 
@@ -1156,6 +1159,8 @@ function Request-Elevation([string[]]$Paths, $Plugins) {
         '-GamePath', ('"' + ($Paths -join '|') + '"'), '-PauseAtEnd')
     if ($Yes)         { $argList += '-Yes' }
     if ($Interactive) { $argList += '-Interactive' }
+    # The admin window may run as another account, whose profile folder is different.
+    $argList += '-SkipProfileCheck'
     if ($Force)       { $argList += '-Force' }
     if ($SkipBepInEx) { $argList += '-SkipBepInEx' }
     Start-Process -FilePath 'powershell.exe' -ArgumentList $argList -Verb RunAs | Out-Null
@@ -1166,9 +1171,31 @@ function Request-Elevation([string[]]$Paths, $Plugins) {
 # ---------------------------------------------------------------------------------------------
 # Main
 # ---------------------------------------------------------------------------------------------
+# The normal game creates its profile on first launch (name, age, terms accepted) in
+# LocalLow\Innersloth\Among Us\player.amogus, for both Steam and Epic. A modded game started
+# before that has no profile, and the online login (Steamworks/EOS) can fail.
+function Test-GameProfile {
+    $file = Join-Path $env:USERPROFILE 'AppData\LocalLow\Innersloth\Among Us\player.amogus'
+    if (-not (Test-Path -LiteralPath $file -PathType Leaf)) { return $false }
+    try { $data = [IO.File]::ReadAllText($file) | ConvertFrom-Json } catch { return $true }   # unknown format: don't block
+    if (-not $data -or -not $data.PSObject.Properties['onboarding']) { return $true }
+    return ([int]$data.onboarding.privacyPolicyVersion -gt 0)
+}
+
 function Invoke-Installer {
     if ($PSVersionTable.PSVersion.Major -lt 5) {
         Write-Err 'PowerShell 5 or newer is required (included with Windows 10 and 11).'
+        return 1
+    }
+    if (-not $SkipProfileCheck -and -not (Test-GameProfile)) {
+        Write-Step 'Start the normal Among Us first'
+        Write-Err 'Among Us has never been set up on this PC (no player profile found).'
+        Write-Info '1. Start the normal Among Us from Steam or Epic Games.'
+        Write-Info '2. Create your profile: accept the terms, enter your age and name.'
+        Write-Info '3. Close the game, then run this installer again.'
+        Write-Info ''
+        Write-Info 'FR: Lance d''abord Among Us normalement (Steam/Epic), cree ton profil'
+        Write-Info '    (conditions, age, pseudo), ferme le jeu, puis relance cet installateur.'
         return 1
     }
     $selected = @(Select-Mods)

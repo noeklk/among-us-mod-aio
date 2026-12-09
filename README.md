@@ -11,7 +11,7 @@ Both are installed by default. Use `-Interactive` to pick only one.
 
 ## Install
 
-**Close Among Us first.**
+**Before installing:** install Among Us (Steam or Epic Games), start it once and create your profile (accept the terms, enter your age and name), then close it. The installer checks this and stops if the game has never been set up, because a modded game without a profile can fail to log in (Steamworks/EOS).
 
 ### Option 1: Double-click (easiest)
 
@@ -45,7 +45,7 @@ The Microsoft Store / Xbox version of Among Us is not supported. Use Steam or Ep
 ## Options
 
 ```powershell
-.\Install-AmongUsMods.ps1 [-Interactive] [-Mods PerfectComms,TouMira] [-GamePath <folder>] [-CopyPath <folder>] [-All] [-Yes] [-Force] [-SkipBepInEx] [-NoShortcut]
+.\Install-AmongUsMods.ps1 [-Interactive] [-Mods PerfectComms,TouMira] [-GamePath <folder>] [-CopyPath <folder>] [-All] [-Yes] [-Force] [-SkipBepInEx] [-NoShortcut] [-SkipProfileCheck]
 ```
 
 | Option | Effect |
@@ -59,6 +59,7 @@ The Microsoft Store / Xbox version of Among Us is not supported. Use Steam or Ep
 | `-Force` | Reinstall even if already up to date |
 | `-SkipBepInEx` | Never install BepInEx; skip installs that don't have it |
 | `-NoShortcut` | Don't create or refresh the modpack's desktop shortcut |
+| `-SkipProfileCheck` | Install even if the normal game has never been started on this PC |
 
 ## Adding a mod
 
