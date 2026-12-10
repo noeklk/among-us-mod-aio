@@ -46,6 +46,10 @@
     Do not create or refresh the desktop shortcut of a pack copy.
 .PARAMETER SkipProfileCheck
     Install even if the normal game has never been started (no Among Us profile on this PC yet).
+.PARAMETER NoFirstLaunch
+    Do not start a new pack copy once after installing it. By default the installer does the
+    first launch itself (BepInEx setup, 1-3 minutes) and closes the game, because the game's
+    Steam login often fails on that very first launch.
 .PARAMETER PauseAtEnd
     Wait for Enter before exiting (used by the .cmd launcher so the window stays open).
 #>
@@ -61,6 +65,7 @@ param(
     [switch]$SkipBepInEx,
     [switch]$NoShortcut,
     [switch]$SkipProfileCheck,
+    [switch]$NoFirstLaunch,
     [switch]$PauseAtEnd
 )
 
@@ -1066,6 +1071,89 @@ function Find-OriginalGame([string]$Copy) {
     return $null
 }
 
+function Read-SharedText([string]$File) {
+    if (-not (Test-Path -LiteralPath $File -PathType Leaf)) { return '' }
+    $fs = $null; $sr = $null
+    try {
+        $fs = New-Object IO.FileStream($File, [IO.FileMode]::Open, [IO.FileAccess]::Read, ([IO.FileShare]::ReadWrite -bor [IO.FileShare]::Delete))
+        $sr = New-Object IO.StreamReader($fs)
+        return $sr.ReadToEnd()
+    } catch { return '' }
+    finally { if ($sr) { $sr.Dispose() } elseif ($fs) { $fs.Dispose() } }
+}
+
+# The very first launch of a new copy is special: BepInEx generates its interop assemblies
+# (1-3 minutes) and the mods set themselves up, and on that launch the game's Steam/EOS login
+# often fails ("Steamworks auth" / "no connection to Steam servers") while the second launch
+# works. So the installer does that first launch itself: it starts the copy, waits until BepInEx
+# has loaded every mod and the game's login step has finished, then closes the game. Settings
+# that need the player (e.g. the Perfect Comms setup) are only saved by the player, so they still
+# appear on the real first launch. Never throws.
+# Only processes whose exe is in $Game (never a game whose path cannot be read).
+function Get-CopyProcesses([string]$Game) {
+    $want = (Get-NormalizedPath $Game).TrimEnd('\')
+    return @(Get-Process -Name 'Among Us' -ErrorAction SilentlyContinue | Where-Object {
+        $dir = $null
+        try { if ($_.Path) { $dir = (Get-NormalizedPath (Split-Path -Parent $_.Path)).TrimEnd('\') } } catch { }
+        $dir -and $dir -ieq $want
+    })
+}
+
+function Invoke-FirstLaunch([string]$Game, [string]$Platform) {
+    try {
+        if ($NoFirstLaunch) { return }
+        $interop = Join-Path $Game 'BepInEx\interop'
+        if ((Test-Path -LiteralPath $interop) -and @(Get-ChildItem -LiteralPath $interop -Filter '*.dll' -ErrorAction SilentlyContinue).Count -gt 0) { return }
+        $exe = Join-Path $Game 'Among Us.exe'
+        if (-not (Test-Path -LiteralPath $exe)) { return }
+        if (Test-IsAdministrator) { Write-Info 'Running as administrator: skipping the automatic first launch.'; return }
+        if (@(Get-Process -Name 'Among Us' -ErrorAction SilentlyContinue).Count -gt 0) {
+            Write-Info 'Among Us is already running: skipping the automatic first launch.'
+            return
+        }
+
+        Write-Step 'Preparing the game (automatic first launch)'
+        Write-Info 'Among Us will open by itself and close again when it is ready (usually 1-3 minutes).'
+        Write-Info 'Please do not touch or close it.'
+        $bepLog = Join-Path $Game 'BepInEx\LogOutput.log'
+        $playerLog = Join-Path $env:USERPROFILE 'AppData\LocalLow\Innersloth\Among Us\Player.log'
+        Remove-Item -LiteralPath $bepLog -Force -ErrorAction SilentlyContinue
+        $started = Get-Date
+        Start-Process -FilePath $exe -WorkingDirectory $Game | Out-Null
+
+        $deadline = $started.AddMinutes(10)
+        $loadedAt = $null
+        $state = 'timeout'
+        while ((Get-Date) -lt $deadline) {
+            Start-Sleep -Seconds 2
+            $running = @(Get-CopyProcesses $Game).Count -gt 0
+            if (-not $loadedAt -and (Read-SharedText $bepLog) -match 'Chainloader startup complete') {
+                $loadedAt = Get-Date
+                Write-Info 'Mods loaded; waiting for the game to finish starting...'
+            }
+            if ($loadedAt) {
+                $loginDone = (Test-Path -LiteralPath $playerLog) -and (Get-Item -LiteralPath $playerLog).LastWriteTime -gt $started -and
+                    (Read-SharedText $playerLog) -match 'finishing (generic )?flow, login status'
+                if ($loginDone) { Start-Sleep -Seconds 5; $state = 'ready'; break }
+                if (((Get-Date) - $loadedAt).TotalSeconds -gt 120) { $state = 'ready'; break }
+            }
+            if (-not $running -and ((Get-Date) - $started).TotalSeconds -gt 20) { $state = 'exited'; break }
+        }
+
+        foreach ($p in @(Get-CopyProcesses $Game)) { try { [void]$p.CloseMainWindow() } catch { } }
+        for ($i = 0; $i -lt 15 -and @(Get-CopyProcesses $Game).Count -gt 0; $i++) { Start-Sleep -Seconds 1 }
+        foreach ($p in @(Get-CopyProcesses $Game)) { try { $p.Kill() } catch { } }
+
+        switch ($state) {
+            'ready'  { Write-Ok 'Game prepared: the next launch starts normally.' }
+            'exited' { Write-Warn 'The game closed during its first launch. It is prepared as far as it got; if the next launch fails, start it once more.' }
+            default  { Write-Warn 'The first launch took more than 10 minutes and was stopped. The next launch may take a little longer.' }
+        }
+    } catch {
+        Write-Warn "Automatic first launch skipped: $($_.Exception.Message)"
+    }
+}
+
 # Deletes a folder tree. rd /s /q removes read-only files, and removes junctions/symlinks without
 # following them, so nothing outside the folder is touched.
 function Remove-FolderTree([string]$Path) {
@@ -1187,8 +1275,9 @@ function Install-PackInto($Pack, $Entry, $Plugins, $Zip = $null, [bool]$Quiet = 
         $target = if ($platform -eq 'Epic') { Join-Path $game $EpicStarterExe } else { Join-Path $game 'Among Us.exe' }
         New-GameShortcut (Split-Path -Leaf $game) $game $target
     }
+    Invoke-FirstLaunch $game $platform
     if ($platform -eq 'Steam') { Write-Info 'Steam must be running when you start this copy.' }
-    if ($Entry.Action -ne 'Update') { Write-Info 'The first launch takes 1-3 minutes while BepInEx prepares the game. This is normal.' }
+    if (-not (Test-Path -LiteralPath (Join-Path $game 'BepInEx\interop'))) { Write-Info 'The first launch takes 1-3 minutes while BepInEx prepares the game. This is normal.' }
 }
 
 function Invoke-PackFlow($Pack, $Plugins) {
@@ -1230,6 +1319,7 @@ function Request-Elevation([string[]]$Paths, $Plugins) {
     $argList += '-SkipProfileCheck'
     if ($Force)       { $argList += '-Force' }
     if ($SkipBepInEx) { $argList += '-SkipBepInEx' }
+    if ($NoFirstLaunch) { $argList += '-NoFirstLaunch' }
     Start-Process -FilePath 'powershell.exe' -ArgumentList $argList -Verb RunAs | Out-Null
     Write-Info 'An administrator window was opened to finish the installation.'
     foreach ($r in $script:Results) { if ($r.Result -eq 'needs-admin') { $r.Result = 'continued as admin' } }

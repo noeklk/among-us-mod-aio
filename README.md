@@ -36,6 +36,7 @@ Run it again any time to update.
 - **Modpacks** (Town of Us: Mira) follow the pack's [official guide](https://au-avengers.github.io/docs.toum.gg/docs/install/intro).
   - **New copy:** your game is copied, without any mod files, to `Among Us - TOU Mira`. For Steam that's next to the game; for Epic it's `%USERPROFILE%\Games`. The pack is extracted into the copy and a desktop shortcut is created (and recreated on every run if you delete it).
   - **Repairs broken pack files:** TOU-Mira 1.7.9-beta2 shipped a broken `Il2CppInteropGcFix.dll` patcher (the cause of "no connection to Steam servers"); the official file is downloaded in its place.
+  - **First launch:** the installer starts the new copy once by itself, waits until BepInEx has set everything up and the game has finished starting (usually 1-3 minutes), then closes it. On that very first launch the game's Steam login often fails, so players would otherwise have to launch twice. Skipped if Among Us is already running, or with `-NoFirstLaunch`.
   - **Epic:** `EpicGamesStarter.exe` is added, which an Epic copy needs to start.
   - **Re-running:** the copy is deleted and rebuilt from scratch from your Steam/Epic game (fresh game files, latest pack, plugins and shortcut), which also fixes a broken copy. The new copy is built before the old one is deleted, and the old one is put back if anything fails. Your Among Us profile and TOU presets are kept (they live in `AppData\LocalLow`), but edits to the copy's `BepInEx\config` files are reset. A pack installed directly into a Steam/Epic game folder is never deleted, only updated.
 - **Leaves a running game alone.** It only waits for Among Us to close when the game is running from the folder being changed.
@@ -45,7 +46,7 @@ The Microsoft Store / Xbox version of Among Us is not supported. Use Steam or Ep
 ## Options
 
 ```powershell
-.\Install-AmongUsMods.ps1 [-Interactive] [-Mods PerfectComms,TouMira] [-GamePath <folder>] [-CopyPath <folder>] [-All] [-Yes] [-Force] [-SkipBepInEx] [-NoShortcut] [-SkipProfileCheck]
+.\Install-AmongUsMods.ps1 [-Interactive] [-Mods PerfectComms,TouMira] [-GamePath <folder>] [-CopyPath <folder>] [-All] [-Yes] [-Force] [-SkipBepInEx] [-NoShortcut] [-SkipProfileCheck] [-NoFirstLaunch]
 ```
 
 | Option | Effect |
@@ -59,6 +60,7 @@ The Microsoft Store / Xbox version of Among Us is not supported. Use Steam or Ep
 | `-Force` | Reinstall even if already up to date |
 | `-SkipBepInEx` | Never install BepInEx; skip installs that don't have it |
 | `-NoShortcut` | Don't create or refresh the modpack's desktop shortcut |
+| `-NoFirstLaunch` | Don't start the new modpack copy once after installing it |
 | `-SkipProfileCheck` | Install even if the normal game has never been started on this PC |
 
 ## Adding a mod
