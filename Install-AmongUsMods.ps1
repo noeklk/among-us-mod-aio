@@ -862,8 +862,9 @@ function Repair-PackFiles($Pack, [string]$Game) {
         foreach ($rf in $Pack.RequiredFiles) {
             $target = Join-Path $Game $rf.Path
             if (Test-PeFile $target) { continue }
-            $what = if (Test-Path -LiteralPath $target) { 'is broken' } else { 'is missing' }
-            Write-Warn "$($rf.Path) $what; downloading the official file from $($rf.Repo)."
+            # Expected with TOU 1.7.9-beta2 (its zip ships a broken file): informational, not a warning.
+            $what = if (Test-Path -LiteralPath $target) { 'ships a broken' } else { 'is missing' }
+            Write-Info "Known issue: this $($Pack.Name) release $what $(Split-Path -Leaf $rf.Path); adding the official one from $($rf.Repo)..."
             try {
                 $rel = Get-LatestAsset $rf.Repo $rf.Asset
                 $file = Get-AssetFile $rel $rf.Asset $null
@@ -1006,25 +1007,40 @@ function Get-PackPlan($Pack) {
     }
 
     if ($existing.Count -gt 0) {
-        # Without -Interactive (or with -GamePath / -All) every existing copy is updated.
-        $updateAll = [bool]($All -or $script:NoPrompt -or $GamePath)
-        if ($existing.Count -eq 1 -and -not $updateAll) {
-            Write-Host ''
-            Write-Info "$($Pack.Name) is already installed in: $($existing[0].Path)"
-            if (Confirm-Action 'Update it?') { $plan.Add([pscustomobject]@{ Action = 'Update'; Path = $existing[0].Path; Source = $null }); return $plan }
-            if (-not (Confirm-Action "Create another $($Pack.Name) copy instead?" $false)) { return $plan }
-        } elseif ($updateAll) {
-            foreach ($e in $existing) { $plan.Add([pscustomobject]@{ Action = 'Update'; Path = $e.Path; Source = $null }) }
-            return $plan
-        } else {
+        # Existing copies are deleted and rebuilt from scratch from the original game (fresh game
+        # files, pack, plugins, shortcut). A pack installed straight into a store game folder, or a
+        # copy whose original game cannot be found, is only updated in place: never deleted.
+        $targets = $existing
+        if ($existing.Count -gt 1 -and -not ($All -or $script:NoPrompt -or $GamePath)) {
             Write-Host ''
             Write-Info "$($Pack.Name) copies found:"
             for ($i = 0; $i -lt $existing.Count; $i++) { Write-Host ("    {0,2}) {1}" -f ($i + 1), $existing[$i].Path) }
-            $picked = Read-Choice $existing 'Update which? number(s) - A = all - Q = quit' $true $false
-            if ($null -eq $picked) { return $plan }
-            foreach ($e in $picked) { $plan.Add([pscustomobject]@{ Action = 'Update'; Path = $e.Path; Source = $null }) }
-            return $plan
+            $targets = Read-Choice $existing 'Reinstall which? number(s) - A = all - Q = quit' $true $false
+            if ($null -eq $targets) { return $plan }
         }
+        $all = @(Get-AllCandidates)
+        $storePaths = @($all | Where-Object { $_.Source -in @('Steam', 'Epic Games', 'Registry') } | ForEach-Object { $_.Path })
+        foreach ($e in @($targets)) {
+            Write-Host ''
+            Write-Info "$($Pack.Name) is already installed in: $($e.Path)"
+            $isStore = ($storePaths -icontains $e.Path) -or ((Split-Path -Leaf $e.Path) -ieq 'Among Us')
+            $source = $null
+            if ($isStore) {
+                Write-Warn 'This is a Steam/Epic game folder, not a copy: it is updated in place, never deleted.'
+            } else {
+                $source = Find-OriginalGame $e.Path
+                if (-not $source) { $s = Select-PackSource $Pack $all; if ($s) { $source = $s.Path } }
+                if (-not $source) { Write-Warn 'Original game not found: the copy is updated in place instead of being rebuilt.' }
+                elseif (-not (Confirm-Action 'Delete this copy and reinstall everything from scratch?')) { $source = $null }
+            }
+            if ($source) {
+                Write-Info "It will be deleted and rebuilt from: $source"
+                $plan.Add([pscustomobject]@{ Action = 'Recreate'; Path = $e.Path; Source = $source })
+            } else {
+                $plan.Add([pscustomobject]@{ Action = 'Update'; Path = $e.Path; Source = $null })
+            }
+        }
+        return $plan
     }
 
     $source = Select-PackSource $Pack $candidates
@@ -1050,10 +1066,61 @@ function Find-OriginalGame([string]$Copy) {
     return $null
 }
 
-function Install-PackInto($Pack, $Entry, $Plugins) {
-    $game = $Entry.Path
-    Write-Step "$(if ($Entry.Action -eq 'Create') { 'Creating' } else { 'Updating' }) $($Pack.Name): $game"
+# Deletes a folder tree. rd /s /q removes read-only files, and removes junctions/symlinks without
+# following them, so nothing outside the folder is touched.
+function Remove-FolderTree([string]$Path) {
+    $full = [IO.Path]::GetFullPath($Path).TrimEnd('\')
+    if ($full.Length -le 3) { throw "Refusing to delete $Path." }
+    if (Test-Path -LiteralPath $full) { & cmd.exe /d /c "rd /s /q `"$full`"" 2>&1 | Out-Null; $global:LASTEXITCODE = 0 }
+    return (-not (Test-Path -LiteralPath $full))
+}
+
+# Rebuilds a pack copy from scratch. The old copy is moved aside first and only deleted once the
+# new one is complete; on any failure the old copy is put back, so the user never loses a working
+# copy. Only a folder holding the pack's marker DLL is ever moved or deleted.
+function Invoke-PackRecreate($Pack, $Entry, $Plugins) {
+    $game = [IO.Path]::GetFullPath($Entry.Path).TrimEnd('\')
+    Write-Step "Reinstalling $($Pack.Name) from scratch: $game"
+    if (-not (Test-Path -LiteralPath (Join-Path $game "BepInEx\plugins\$($Pack.MarkerDll)"))) { throw "$game does not contain $($Pack.MarkerDll); it was not deleted." }
+    if (-not (Test-DirectoryWritable $game)) { Write-Warn "No write permission for $game."; Add-Result $game $Pack.Name 'needs-admin'; return }
+
+    # Download first, so a failed download changes nothing.
     $release = Get-ModRelease $Pack
+    $zip = Get-AssetFile $release $Pack.Name $null
+
+    $old = "$game.old-" + [Guid]::NewGuid().ToString('N').Substring(0, 8)
+    try { [IO.Directory]::Move($game, $old) }
+    catch { throw "Could not replace $game (a file in it may be in use; close the game and any open BepInEx window): $($_.Exception.Message)" }
+    Write-Info 'Old copy moved aside; building a fresh one...'
+
+    $before = $script:Results.Count
+    $ok = $false
+    try {
+        Install-PackInto $Pack ([pscustomobject]@{ Action = 'Create'; Path = $game; Source = $Entry.Source }) $Plugins $zip $true
+        $ok = -not @($script:Results | Select-Object -Skip $before | Where-Object { $_.Item -eq $Pack.Name -and $_.Result -ne 'installed' }).Count
+    } catch {
+        Write-Err $_.Exception.Message
+    }
+    if ($ok) {
+        if (Remove-FolderTree $old) { Write-Ok 'Old copy deleted.' }
+        else { Write-Warn "The old copy could not be fully deleted; you can delete it yourself: $old" }
+        return
+    }
+    Write-Warn 'Rebuilding failed; restoring the old copy.'
+    if ((Remove-FolderTree $game) -and $(try { [IO.Directory]::Move($old, $game); $true } catch { $false })) {
+        Write-Ok "Old copy restored: $game"
+    } else {
+        Write-Err "Could not restore the old copy automatically. It is in: $old"
+    }
+    if (-not @($script:Results | Select-Object -Skip $before | Where-Object { $_.Item -eq $Pack.Name }).Count) { Add-Result $game $Pack.Name 'failed' }
+}
+
+function Install-PackInto($Pack, $Entry, $Plugins, $Zip = $null, [bool]$Quiet = $false) {
+    if ($Entry.Action -eq 'Recreate') { Invoke-PackRecreate $Pack $Entry $Plugins; return }
+    $game = $Entry.Path
+    if (-not $Quiet) { Write-Step "$(if ($Entry.Action -eq 'Create') { 'Creating' } else { 'Updating' }) $($Pack.Name): $game" }
+    $release = Get-ModRelease $Pack
+    $zip = $Zip
 
     if ($Entry.Action -eq 'Create') {
         $parent = Split-Path -Parent $game
@@ -1091,7 +1158,7 @@ function Install-PackInto($Pack, $Entry, $Plugins) {
         Write-Ok "$($Pack.Name) $($installed.Version) is already the latest version."
         Add-Result $game $Pack.Name 'up-to-date'
     } else {
-        $zip = Get-AssetFile $release $Pack.Name $null
+        if (-not $zip) { $zip = Get-AssetFile $release $Pack.Name $null }
         $root = Get-ExtractedRoot $zip
         if (-not (Test-Path -LiteralPath (Join-Path $root "BepInEx\plugins\$($Pack.MarkerDll)"))) {
             throw "$($release.Name) does not contain BepInEx\plugins\$($Pack.MarkerDll); the release layout changed."
@@ -1121,7 +1188,7 @@ function Install-PackInto($Pack, $Entry, $Plugins) {
         New-GameShortcut (Split-Path -Leaf $game) $game $target
     }
     if ($platform -eq 'Steam') { Write-Info 'Steam must be running when you start this copy.' }
-    if ($Entry.Action -eq 'Create') { Write-Info 'The first launch takes 1-3 minutes while BepInEx prepares the game. This is normal.' }
+    if ($Entry.Action -ne 'Update') { Write-Info 'The first launch takes 1-3 minutes while BepInEx prepares the game. This is normal.' }
 }
 
 function Invoke-PackFlow($Pack, $Plugins) {
